@@ -43,36 +43,6 @@ function normalizePaymentSettings(value) {
   };
 }
 
-
-// Availability blocks expire automatically using India Standard Time (IST).
-function istNow() {
-  return Date.now();
-}
-function timeExpiry(date, label) {
-  const match = /^(ಬೆಳಿಗ್ಗೆ|ಮಧ್ಯಾಹ್ನ|ಸಂಜೆ|ರಾತ್ರಿ)\s*(\d{1,2}):(\d{2})$/.exec(label);
-  if (!match) return Date.parse(`${date}T23:59:59+05:30`);
-  const [, period, rawHour, rawMinute] = match;
-  let hour = Number(rawHour);
-  const minute = Number(rawMinute);
-  if (period === "ಮಧ್ಯಾಹ್ನ") hour = hour === 12 ? 12 : hour + 12;
-  else if (period === "ಸಂಜೆ") hour = hour === 12 ? 12 : hour + 12;
-  else if (period === "ರಾತ್ರಿ") hour = hour === 12 ? 0 : hour + 12;
-  return Date.parse(`${date}T${String(hour).padStart(2,"0")}:${String(minute).padStart(2,"0")}:00+05:30`);
-}
-function cleanExpiredBlocks(value) {
-  const now = istNow();
-  const dates = Array.isArray(value?.dates) ? value.dates.filter(d =>
-    Date.parse(`${d}T23:59:59+05:30`) >= now
-  ) : [];
-  const times = {};
-  for (const [date, slots] of Object.entries(value?.times || {})) {
-    if (!Array.isArray(slots)) continue;
-    const remaining = slots.filter(label => timeExpiry(date, label) >= now);
-    if (remaining.length) times[date] = [...new Set(remaining)];
-  }
-  return { ...value, dates: [...new Set(dates)], times };
-}
-
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -118,12 +88,7 @@ export default async (request) => {
     const store = getStore(STORE_NAME);
     if (request.method === "GET") {
       const stored = await store.get(KEY, { type: "json", consistency: "strong" }) || emptySettings();
-      const cleaned = cleanExpiredBlocks(stored);
-      if (JSON.stringify(cleaned.dates) !== JSON.stringify(stored.dates || []) ||
-          JSON.stringify(cleaned.times) !== JSON.stringify(stored.times || {})) {
-        await store.setJSON(KEY, { ...cleaned, ...normalizePaymentSettings(cleaned) });
-      }
-      return json({ ...cleaned, ...normalizePaymentSettings(cleaned) });
+      return json({ ...stored, ...normalizePaymentSettings(stored) });
     }
     if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
@@ -135,22 +100,16 @@ export default async (request) => {
     const body = await request.json();
     if (body.action === "verify") {
       const stored = await store.get(KEY, { type: "json", consistency: "strong" }) || emptySettings();
-      const cleaned = cleanExpiredBlocks(stored);
-      if (JSON.stringify(cleaned.dates) !== JSON.stringify(stored.dates || []) ||
-          JSON.stringify(cleaned.times) !== JSON.stringify(stored.times || {})) {
-        await store.setJSON(KEY, { ...cleaned, ...normalizePaymentSettings(cleaned) });
-      }
-      const settings = { ...cleaned, ...normalizePaymentSettings(cleaned) };
+      const settings = { ...stored, ...normalizePaymentSettings(stored) };
       return json({ ok: true, settings });
     }
     if (body.action !== "save" || !validSettings(body.settings)) return json({ error: "Invalid settings" }, 400);
     const paymentSettings = normalizePaymentSettings(body.settings);
-    const cleaned = cleanExpiredBlocks({
+    await store.setJSON(KEY, {
       dates: [...new Set(body.settings.dates)],
       times: body.settings.times,
       ...paymentSettings,
-    });
-    await store.setJSON(KEY, cleaned);
+    }, { onlyIfMatch: undefined });
     const stored = await store.get(KEY, { type: "json", consistency: "strong" }) || emptySettings();
     const saved = { ...stored, ...normalizePaymentSettings(stored) };
     return json({ ok: true, settings: saved });
